@@ -65,13 +65,6 @@ YT Analyzer is a premium, AI-driven platform designed to transform raw YouTube d
 
 ---
 
-## 📸 Screenshots
-
-| Dashboard | Analysis | Settings |
-| :--- | :--- | :--- |
-| ![Dashboard](https://images.unsplash.com/photo-1551288049-bbda3fc66857?w=400) | ![Analysis](https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=400) | ![Settings](https://images.unsplash.com/photo-1551434678-e076c223a692?w=400) |
-
----
 
 ## 📄 License
 
