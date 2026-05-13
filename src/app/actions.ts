@@ -1,7 +1,7 @@
 "use server";
 
 import { nvidiaAI } from "@/lib/ai/nvidia";
-import { supabaseAdmin } from "@/lib/supabase-admin";
+import { supabaseAdmin, checkSupabaseConnectivity } from "@/lib/supabase-admin";
 import { fetchYouTubeComments, extractVideoId } from "@/lib/youtube";
 
 // ── Types ──
@@ -19,15 +19,53 @@ export interface IngestionResult {
 }
 
 /**
+ * Helper: Process items in concurrent batches.
+ * e.g. batchConcurrent(items, 10, fn) runs 10 at a time.
+ */
+async function batchConcurrent<T, R>(
+  items: T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const batch = items.slice(i, i + batchSize);
+    const batchResults = await Promise.all(batch.map(fn));
+    results.push(...batchResults);
+  }
+  return results;
+}
+
+/**
  * Server action: Full YouTube ingestion pipeline.
- * Sequence: Auth → Scrape → Embed → Insert → Reason → Save themes.
+ * Sequence: Connectivity Check → Scrape → Embed → Insert → Reason → Save themes.
+ *
+ * Performance targets:
+ * - Connectivity check: <4s (fails fast if Supabase is paused)
+ * - YouTube scrape: ~1s
+ * - Embeddings: 10 concurrent requests = ~2-3s for 50 comments
+ * - Theme generation: ~3-4s (dual-batch + synthesis)
+ * - DB inserts: ~1s
+ * - Total target: <12s
  */
 export async function ingestYoutubeData(videoUrl: string): Promise<IngestionResult> {
+  const startTime = Date.now();
+  
   try {
+    // ── 0) Fast fail: Check if Supabase is reachable ──
+    const isReachable = await checkSupabaseConnectivity();
+    if (!isReachable) {
+      return {
+        success: false,
+        stage: "error",
+        message: "Database is unreachable. Your Supabase project may be paused. Please visit supabase.com/dashboard to restore it, then try again."
+      };
+    }
+    console.log(`[Pipeline] Supabase connectivity OK (${Date.now() - startTime}ms)`);
+
     // ── a) Auth Guard ──
     const { data: { user }, error: authError } = await supabaseAdmin.auth.getUser();
     if (authError || !user) {
-      // For development, use a fallback user ID if auth is not configured
       console.warn("[Auth] No authenticated user found. Using service role for development.");
     }
     const userId = user?.id;
@@ -56,7 +94,7 @@ export async function ingestYoutubeData(videoUrl: string): Promise<IngestionResu
     }
 
     const comments = rawComments.filter((c: any) => cleanComment(c.text));
-    console.log(`[Pipeline] Scraped ${rawComments.length} comments. Filtered to ${comments.length} high-signal comments.`);
+    console.log(`[Pipeline] Scraped ${rawComments.length} comments. Filtered to ${comments.length} high-signal. (${Date.now() - startTime}ms)`);
 
     // ── Create source record (Idempotent) & Clean State ──
     let sourceId: string | undefined;
@@ -74,23 +112,29 @@ export async function ingestYoutubeData(videoUrl: string): Promise<IngestionResu
 
       if (sourceError) {
         console.error("[SUPABASE ERROR] sources upsert failed:", sourceError);
+        return { success: false, stage: "error", message: `Database error: ${sourceError.message}. Check if your Supabase project is active.` };
       } else {
         sourceId = sourceData?.id;
-        console.log(`[SUPABASE SUCCESS] Source ready: ${sourceId}`);
+        console.log(`[SUPABASE SUCCESS] Source ready: ${sourceId} (${Date.now() - startTime}ms)`);
         // Truncate previous data derived from this source
         if (sourceId) {
-          await supabaseAdmin.from('content_themes').delete().eq('source_id', sourceId);
-          await supabaseAdmin.from('audience_inputs').delete().eq('source_id', sourceId);
+          await Promise.all([
+            supabaseAdmin.from('content_themes').delete().eq('source_id', sourceId),
+            supabaseAdmin.from('audience_inputs').delete().eq('source_id', sourceId),
+          ]);
         }
       }
     }
 
-    // ── c) Embed: Mass Parallelized Generation ──
-    console.log(`[Pipeline] Vectorizing ${comments.length} comments concurrently...`);
-    
-    // Fire all 50 requests simultaneously
-    const results = await Promise.all(
-      comments.map(async (c) => {
+    // ── c) Embed + Reason IN PARALLEL ──
+    // Start both embedding and theme generation concurrently since they're independent
+    console.log(`[Pipeline] Starting parallel embed + reason phase... (${Date.now() - startTime}ms)`);
+
+    // Embedding task: 10 concurrent requests at a time
+    const embeddingTask = batchConcurrent(
+      comments,
+      10,
+      async (c: any) => {
         try {
           const embedding = await nvidiaAI.generateEmbedding(c.text);
           return {
@@ -101,98 +145,86 @@ export async function ingestYoutubeData(videoUrl: string): Promise<IngestionResu
             user_id: userId || null
           };
         } catch (e) {
-          console.warn(`[Pipeline] Skipping comment due to embedding error:`, e);
+          console.warn(`[Pipeline] Skipping comment due to embedding error.`);
           return null;
         }
-      })
-    );
-    
-    const embeddedComments = results.filter(Boolean);
-
-    console.log(`[Pipeline] Vectorized ${embeddedComments.length}/${comments.length} comments.`);
-
-    // ── d) Insert: Batch insert into audience_inputs ──
-    let insertedRows = 0;
-    if (embeddedComments.length > 0) {
-      const { error: insertError } = await supabaseAdmin
-        .from('audience_inputs')
-        .insert(embeddedComments, { count: 'estimated' });
-
-      if (insertError) {
-        console.error("[SUPABASE ERROR] audience_inputs insert failed:", insertError);
-        return { success: false, stage: "error", message: `Database insert failed: ${insertError.message}` };
-      } else {
-        insertedRows = embeddedComments.length;
-        console.log(`[SUPABASE SUCCESS] Inserted ${insertedRows} vectors.`);
       }
-    }
+    );
 
-    // ── e) Reason: Cluster into themes (Parallel Dual-Batch Llama 8B) ──
-    if (insertedRows === 0 && embeddedComments.length === 0) {
-      return { success: false, stage: "error", message: "No data to analyze." };
-    }
-    
-    console.log(`[Pipeline] Clustering ${comments.length} comments via Dual-Batch Llama 3.1 8B...`);
-    
-    // Map comments to include significance
+    // Theme generation task (runs concurrently with embeddings)
     const significantQuestions = comments.map((c: any) => ({
       text: c.text,
-      significance: (c.likeCount || 0) + (c.replyCount || 0) * 2 // Replies weighted slightly more
+      significance: (c.likeCount || 0) + (c.replyCount || 0) * 2
     }));
 
-    // Split into 2 batches
     const midPoint = Math.ceil(significantQuestions.length / 2);
     const batchA = significantQuestions.slice(0, midPoint);
     const batchB = significantQuestions.slice(midPoint);
 
-    let themes;
-    try {
-      const [themesA, themesB] = await Promise.all([
-        batchA.length > 0 ? nvidiaAI.generateThemes(batchA) : Promise.resolve([]),
-        batchB.length > 0 ? nvidiaAI.generateThemes(batchB) : Promise.resolve([])
-      ]);
-      
-      const combinedThemes = [...themesA, ...themesB];
-      console.log(`[Pipeline] Synthesizing ${combinedThemes.length} partial themes...`);
-      themes = await nvidiaAI.synthesizeThemes(combinedThemes);
+    const themeTask = (async () => {
+      try {
+        const [themesA, themesB] = await Promise.all([
+          batchA.length > 0 ? nvidiaAI.generateThemes(batchA) : Promise.resolve([]),
+          batchB.length > 0 ? nvidiaAI.generateThemes(batchB) : Promise.resolve([])
+        ]);
 
-    } catch (reasonError) {
-      const msg = reasonError instanceof Error ? reasonError.message : "Reasoning failed";
-      console.error("[Pipeline] Theme generation error:", msg);
-      themes = [{ title: "Processing Error", description: msg, demandScore: "Low", category: "Error" }];
-    }
+        const combinedThemes = [...themesA, ...themesB];
+        console.log(`[Pipeline] Synthesizing ${combinedThemes.length} partial themes...`);
+        return await nvidiaAI.synthesizeThemes(combinedThemes);
+      } catch (reasonError) {
+        const msg = reasonError instanceof Error ? reasonError.message : "Reasoning failed";
+        console.error("[Pipeline] Theme generation error:", msg);
+        return [{ title: "Processing Error", description: msg, demandScore: "Low", category: "Error" }];
+      }
+    })();
 
-    // ── Save themes to content_themes ──
+    // Wait for BOTH in parallel
+    const [embeddingResults, themes] = await Promise.all([embeddingTask, themeTask]);
+    const embeddedComments = embeddingResults.filter(Boolean);
+
+    console.log(`[Pipeline] Parallel phase done: ${embeddedComments.length} vectors, ${themes.length} themes. (${Date.now() - startTime}ms)`);
+
+    // ── d) Insert vectors + themes IN PARALLEL ──
     const scoreMap: Record<string, number> = { "High": 90, "Medium": 50, "Low": 20 };
 
-    if (themes.length > 0) {
-      const themesToInsert = themes.map(theme => ({
-        user_id: userId || null,
-        source_id: sourceId || null,
-        title: theme.title,
-        description: theme.description,
-        category: theme.category || "General",
-        demand_score: scoreMap[theme.demandScore] ?? 50,
-      }));
+    const insertVectorsTask = embeddedComments.length > 0
+      ? supabaseAdmin.from('audience_inputs').insert(embeddedComments, { count: 'estimated' })
+      : Promise.resolve({ error: null });
 
-      const { data: themeData, error: themeInsertError } = await supabaseAdmin
-        .from('content_themes')
-        .insert(themesToInsert)
-        .select();
+    const themesToInsert = themes.map(theme => ({
+      user_id: userId || null,
+      source_id: sourceId || null,
+      title: theme.title,
+      description: theme.description,
+      category: theme.category || "General",
+      demand_score: scoreMap[theme.demandScore] ?? 50,
+    }));
 
-      if (themeInsertError) {
-        console.error("[SUPABASE ERROR] content_themes insert failed:", themeInsertError);
-        throw new Error(`DATABASE_FAIL: ${themeInsertError.message}`);
-      } else {
-        console.log(`[SUPABASE SUCCESS] Inserted ${themeData.length} themes.`);
-      }
+    const insertThemesTask = themesToInsert.length > 0
+      ? supabaseAdmin.from('content_themes').insert(themesToInsert).select()
+      : Promise.resolve({ data: [], error: null });
+
+    const [vectorResult, themeResult] = await Promise.all([insertVectorsTask, insertThemesTask]);
+
+    if (vectorResult.error) {
+      console.error("[SUPABASE ERROR] audience_inputs insert failed:", vectorResult.error);
+    } else {
+      console.log(`[SUPABASE SUCCESS] Inserted ${embeddedComments.length} vectors.`);
     }
 
-    console.log(`[Pipeline] ✅ Complete. ${embeddedComments.length} vectors, ${themes.length} themes.`);
+    if (themeResult.error) {
+      console.error("[SUPABASE ERROR] content_themes insert failed:", themeResult.error);
+    } else {
+      console.log(`[SUPABASE SUCCESS] Inserted ${themes.length} themes.`);
+    }
+
+    const totalMs = Date.now() - startTime;
+    console.log(`[Pipeline] ✅ Complete in ${totalMs}ms. ${embeddedComments.length} vectors, ${themes.length} themes.`);
+    
     return {
       success: true,
       stage: "done",
-      message: `Ingested ${embeddedComments.length} comments into ${themes.length} themes.`,
+      message: `Ingested ${embeddedComments.length} comments into ${themes.length} themes in ${(totalMs / 1000).toFixed(1)}s.`,
       commentCount: embeddedComments.length,
       themesCount: themes.length,
       themes,
@@ -201,6 +233,14 @@ export async function ingestYoutubeData(videoUrl: string): Promise<IngestionResu
 
   } catch (error) {
     const msg = error instanceof Error ? error.message : "Unknown pipeline error";
+    // Detect abort/timeout errors
+    if (msg.includes('aborted') || msg.includes('fetch failed') || msg.includes('ENOTFOUND')) {
+      return {
+        success: false,
+        stage: "error",
+        message: "Database connection timed out. Your Supabase project may be paused. Visit supabase.com/dashboard to restore it."
+      };
+    }
     console.error("[Pipeline] Fatal error:", msg);
     return { success: false, stage: "error", message: msg, error: msg };
   }
@@ -211,6 +251,12 @@ export async function ingestYoutubeData(videoUrl: string): Promise<IngestionResu
  */
 export async function ingestBatchData(segments: string[], sourceName: string): Promise<IngestionResult> {
   try {
+    // Fast fail connectivity check
+    const isReachable = await checkSupabaseConnectivity();
+    if (!isReachable) {
+      return { success: false, stage: "error", message: "Database is unreachable. Your Supabase project may be paused." };
+    }
+
     const { data: { user }, error: authError } = await supabaseAdmin.auth.getUser();
     const userId = user?.id;
 
@@ -235,22 +281,25 @@ export async function ingestBatchData(segments: string[], sourceName: string): P
       sourceId = sourceData?.id;
     }
 
-    // Embeddings
+    // Embeddings — 10 concurrent
     console.log(`[Batch Pipeline] Vectorizing...`);
-    const embeddedComments = [];
-    for (const text of segments) {
-      try {
-        const embedding = await nvidiaAI.generateEmbedding(text);
-        embeddedComments.push({
-          raw_text: text,
-          author_handle: 'imported_user',
-          embedding: `[${embedding.join(',')}]`,
-          ...(sourceId ? { source_id: sourceId } : {}),
-        });
-      } catch (err) {
-        console.warn(`[Batch Pipeline] Skipping segment due to embedding error.`);
+    const embeddedComments = (await batchConcurrent(
+      segments,
+      10,
+      async (text) => {
+        try {
+          const embedding = await nvidiaAI.generateEmbedding(text);
+          return {
+            raw_text: text,
+            author_handle: 'imported_user',
+            embedding: `[${embedding.join(',')}]`,
+            ...(sourceId ? { source_id: sourceId } : {}),
+          };
+        } catch {
+          return null;
+        }
       }
-    }
+    )).filter(Boolean);
 
     // Insert inputs
     if (embeddedComments.length > 0 && sourceId) {

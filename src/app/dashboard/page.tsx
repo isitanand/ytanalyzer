@@ -186,33 +186,37 @@ export default function DashboardPage() {
   useEffect(() => {
     let currentSourceId = activeSourceId || rawSourceId;
 
-    // ── Session Persistence ──
-    if (!currentSourceId) {
-      const stored = sessionStorage.getItem("last_viewed_source");
-      if (stored) {
-        router.replace(`/dashboard?sourceId=${stored}`);
-        return;
-      }
-    } else {
-      sessionStorage.setItem("last_viewed_source", currentSourceId);
-    }
-
     const fetchData = async () => {
       setLoading(true);
 
-      // ── Step 1: Ensure explicit ID ──
-      if (rawSourceId && rawSourceId !== activeSourceId) {
-        setActiveSourceId(rawSourceId);
+      // ── Step 1: If no source ID, try sessionStorage, then DB ──
+      if (!currentSourceId) {
+        const stored = typeof window !== "undefined" ? sessionStorage.getItem("last_viewed_source") : null;
+        if (stored) {
+          currentSourceId = stored;
+        } else {
+          // Auto-fetch latest source from DB
+          const { data: latestSource } = await supabaseClient
+            .from("sources")
+            .select("id")
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .single();
+          if (latestSource) {
+            currentSourceId = latestSource.id;
+          }
+        }
       }
 
       if (!currentSourceId) {
-        // Wait in loading skeleton per requirement. No fallback fetching.
-        return;
-      }
-
-      if (!currentSourceId) {
+        // Genuinely no data — show empty/onboarding state
         setLoading(false);
         return;
+      }
+
+      setActiveSourceId(currentSourceId);
+      if (typeof window !== "undefined") {
+        sessionStorage.setItem("last_viewed_source", currentSourceId);
       }
 
       // ── Step 2: Fetch segmented data ──
@@ -307,21 +311,35 @@ export default function DashboardPage() {
             </div>
           ) : !hasData ? (
             <section className={cn("bg-surface-container-low rounded-2xl border border-outline-variant/10 p-12 flex flex-col items-center text-center")}>
-              <div className={cn("w-16 h-16 rounded-2xl bg-primary/10 flex items-center justify-center mb-6")}>
-                <Database className={cn("w-8 h-8 text-primary opacity-60")} />
+              <div className={cn("w-20 h-20 rounded-2xl bg-gradient-to-br from-primary/20 to-violet-600/10 flex items-center justify-center mb-6 relative")}>
+                <Zap className={cn("w-10 h-10 text-primary")} />
+                <span className="absolute -top-1 -right-1 w-4 h-4 bg-emerald-500 rounded-full border-2 border-neutral-900 animate-pulse" />
               </div>
-              <h3 className={cn("text-xl font-bold text-neutral-100 font-display mb-2")}>No data captured.</h3>
-              <p className={cn("text-sm text-neutral-500 font-body max-w-md mb-6")}>
-                Your Intelligence Graph is empty. Use the sidebar to inject a YouTube source or CSV and begin audience analysis.
+              <h3 className={cn("text-2xl font-extrabold text-neutral-100 font-display mb-3")}>Welcome to Studio Intelligence</h3>
+              <p className={cn("text-sm text-neutral-400 font-body max-w-lg mb-8 leading-relaxed")}>
+                Your audience intelligence engine is ready. Inject a YouTube video to unlock AI-powered theme clustering, demand scoring, and content scheduling.
               </p>
+              <div className={cn("grid grid-cols-1 md:grid-cols-3 gap-4 w-full max-w-xl mb-8")}>
+                {[
+                  { step: "1", title: "Inject Source", desc: "Paste a YouTube URL" },
+                  { step: "2", title: "AI Analysis", desc: "50 signals vectorized" },
+                  { step: "3", title: "Get Insights", desc: "Themes & demand scores" },
+                ].map((s) => (
+                  <div key={s.step} className={cn("bg-neutral-800/40 rounded-xl p-4 text-left border border-neutral-800/60")}>
+                    <span className={cn("text-[10px] font-bold text-primary uppercase tracking-widest")}>Step {s.step}</span>
+                    <p className={cn("text-sm font-bold text-neutral-200 mt-1 font-display")}>{s.title}</p>
+                    <p className={cn("text-xs text-neutral-500 font-body mt-0.5")}>{s.desc}</p>
+                  </div>
+                ))}
+              </div>
               <button
                 id="empty-state-inject-btn"
                 className={cn(
-                  "py-2.5 px-6 bg-surface-container-high border border-outline-variant/20 text-neutral-300 text-xs font-bold uppercase tracking-widest rounded-xl hover:bg-neutral-800 transition-all active:scale-95"
+                  "py-3 px-8 bg-gradient-to-r from-primary to-violet-600 text-white text-xs font-bold uppercase tracking-widest rounded-xl hover:shadow-[0_0_30px_-5px_rgba(139,92,246,0.5)] transition-all active:scale-95"
                 )}
                 onClick={() => document.getElementById('sidebar-inject-btn')?.click()}
               >
-                Inject Source
+                Inject Your First Source
               </button>
             </section>
           ) : (

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Inter, Geist } from "next/font/google";
 import localFont from "next/font/local";
 import { cn } from "@/lib/utils";
+import { Suspense } from "react";
 import ShellLayout from "@/components/ShellLayout";
 import "./globals.css";
 
@@ -29,7 +30,9 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         inter.variable,
         monaSans.variable
       )}>
-        <ShellLayout>{children}</ShellLayout>
+        <Suspense fallback={null}>
+          <ShellLayout>{children}</ShellLayout>
+        </Suspense>
       </body>
     </html>
   );

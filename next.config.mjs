@@ -1,10 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  experimental: {
-    turbo: {
-      root: '.'
-    }
-  }
+  turbopack: {}
 };
 
 export default nextConfig;
