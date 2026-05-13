@@ -39,3 +39,17 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# logs and temporary files
+*.log
+.ts-error.txt
+stitch_dashboard.html
+stitch_paths.txt
+check.ts
+db_verify.ts
+test-ingest.js
+AGENTS.md
+CLAUDE.md
+
+# ide
+.vscode/
